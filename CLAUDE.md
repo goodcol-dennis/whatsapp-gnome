@@ -207,7 +207,10 @@ many active WebGL contexts", CSP `manifest-src` unrecognized.
 ### Robustness (implemented)
 - `WEBKIT_DMABUF_RENDERER_DISABLE_GBM=1` set before `import gi` (playbook §4
   #29 — Arrow Lake-P dmabuf shearing on i915; `WHATSAPP_FORCE_DMABUF=1`
-  bypasses the guard to re-test the hardware).
+  bypasses the guard to re-test the hardware). On hybrid Intel+NVIDIA boxes
+  the same block pins `__EGL_VENDOR_LIBRARY_FILENAMES` to the Mesa ICD when
+  the boot-VGA GPU is Mesa-driven — otherwise glvnd hands the surfaceless
+  platform to NVIDIA and pages render on the dGPU (playbook #29, 2026-08-25).
 - `set_enable_page_cache(False)` (playbook §4 #28 — bfcache parks documents
   with open IndexedDB connections and deadlocks the next page's `open()`;
   verified on Slack, preventative here).

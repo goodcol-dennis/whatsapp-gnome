@@ -10,6 +10,30 @@ import sys
 import time
 from urllib.parse import unquote, urlparse
 
+_MESA_EGL_ICD = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+
+
+def _primary_gpu_is_mesa_driven():
+    """True when the boot VGA device — the GPU the compositor scans out on —
+    is bound to a kernel driver Mesa can drive (i915/xe/amdgpu…); False on an
+    NVIDIA-primary box or when sysfs is unreadable."""
+    drm = "/sys/class/drm"
+    try:
+        cards = [c for c in os.listdir(drm) if c.startswith("card") and "-" not in c]
+    except OSError:
+        return False
+    for card in cards:
+        dev = os.path.join(drm, card, "device")
+        try:
+            with open(os.path.join(dev, "boot_vga")) as f:
+                if f.read().strip() != "1":
+                    continue
+            return os.path.basename(os.readlink(os.path.join(dev, "driver"))) != "nvidia"
+        except OSError:
+            continue
+    return False
+
+
 # Arrow Lake-P dmabuf shearing (playbook §4 #29): with the GPU on i915, GBM
 # mis-negotiates dmabuf tiling modifiers and frames arrive sheared into
 # diagonal bands — in every WebKitGTK app (reproduced in stock GNOME Web).
@@ -19,6 +43,19 @@ from urllib.parse import unquote, urlparse
 # WHATSAPP_FORCE_DMABUF=1 disables this guard (to re-test the hardware).
 if os.environ.get("WHATSAPP_FORCE_DMABUF") != "1":
     os.environ.setdefault("WEBKIT_DMABUF_RENDERER_DISABLE_GBM", "1")
+    # Hybrid-graphics cost of that knob (found 2026-08-25, Meteor Lake + NVIDIA
+    # RTX 500 laptop): without GBM the web process opens a *surfaceless* EGL
+    # display, and glvnd hands that platform to the first vendor ICD that
+    # advertises it — NVIDIA's (10_nvidia.json sorts before 50_mesa.json). Pages
+    # then render on the discrete GPU while GNOME composites on the iGPU, and
+    # every 4K frame crosses PCIe: severe slowness, dGPU never sleeps. Pin the
+    # Mesa ICD so surfaceless lands on the compositor's GPU (Mesa skips render
+    # nodes it has no driver for). Only when that GPU is Mesa-driven — on an
+    # NVIDIA-primary box the pin would strand WebKit on llvmpipe. No-op on a
+    # single-GPU Intel box (playbook #29). The GBM path needs no pin: it opens
+    # the compositor's own render node, which NVIDIA's ICD declines.
+    if os.path.exists(_MESA_EGL_ICD) and _primary_gpu_is_mesa_driven():
+        os.environ.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", _MESA_EGL_ICD)
 
 import gi
 
