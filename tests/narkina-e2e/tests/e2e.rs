@@ -13,6 +13,11 @@
 
 use narkina::{Modifier, Session};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -41,6 +46,11 @@ impl Harness {
             .expect("failed to launch whatsapp.py under cage");
         session.sleep(WARMUP);
         Harness { session, test_dir }
+    }
+
+    /// The app's captured stderr (dev log in --test mode), for assertion messages.
+    fn app_log(&self) -> String {
+        fs::read_to_string(self.test_dir.join("app-stderr.log")).unwrap_or_default()
     }
 
     fn input_file(&self) -> PathBuf {
@@ -92,6 +102,47 @@ impl Drop for Harness {
     }
 }
 
+/// Local HTTP server that serves `body` as a `Content-Disposition: attachment`
+/// download, holding the body back for `hold` after its first chunk so the
+/// download stays observably in flight. Each connection gets its own thread,
+/// so a second request for the same URL is answered while the first is
+/// still held — exactly what a repeat click on a link produces.
+fn serve_attachment(name: &str, body: Vec<u8>, hold: Duration) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local http server");
+    let url = format!("http://{}/{}", listener.local_addr().unwrap(), name);
+    let name = name.to_string();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else { break };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let (name, body) = (name.clone(), body.clone());
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                     Content-Disposition: attachment; filename=\"{name}\"\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                // WebKit sniffs the MIME of a main resource from its first
+                // body bytes before it runs the RESPONSE policy, so headers
+                // alone never start the download: send a first chunk, then
+                // hold the rest.
+                let (first, rest) = body.split_at(body.len().min(4096));
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(first);
+                let _ = stream.flush();
+                thread::sleep(hold);
+                let _ = stream.write_all(rest);
+            });
+        }
+    });
+    (url, hits)
+}
+
 fn assert_alive(h: &mut Harness, what: &str) {
     h.session.assert_alive(what);
 }
@@ -120,6 +171,28 @@ fn full_scenario() {
     // ── P1: downloads dir visibility ────────────────────────────
     let dl_dir = h.state("dl_dir");
     assert!(!dl_dir.is_empty(), "download dir should resolve");
+
+    // ── P2b: download indicator + duplicate guard ───────────────
+    // A held-back attachment keeps the download in flight long enough to
+    // see it counted; a second navigation to the same URL is what a repeat
+    // click produces and must not start a second copy.
+    let (url, hits) = serve_attachment("narkina-download.bin", vec![0u8; 256 * 1024], Duration::from_secs(8));
+    h.send_cmd(&["navigate", &url]);
+    h.session.sleep(Duration::from_millis(1500));
+    assert_eq!(h.state("dl_active"), "1", "download should be in flight (server hits: {}); app stderr:\n{}", hits.load(Ordering::SeqCst), h.app_log());
+    h.send_cmd(&["navigate", &url]);
+    h.session.sleep(Duration::from_millis(1500));
+    assert_eq!(h.state("dl_active"), "1", "repeat click must not start a second download (server hits: {}); app stderr:\n{}", hits.load(Ordering::SeqCst), h.app_log());
+    assert_eq!(h.state("dl_dupes"), "1", "repeat click should be counted as a duplicate");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while h.state("dl_active") != "0" {
+        assert!(Instant::now() < deadline, "download never finished");
+        h.session.sleep(Duration::from_millis(500));
+    }
+    let files = h.state("dl_files");
+    assert!(files.contains("narkina-download.bin"), "file should land in dl_dir, got '{files}'");
+    assert!(!files.contains("narkina-download (2).bin"), "duplicate must not be saved, got '{files}'");
+    assert_alive(&mut h, "app after downloads");
 
     // ── P2: zoom ────────────────────────────────────────────────
     let zoom_before = h.state("zoom");

@@ -16,8 +16,17 @@
 | GTK | 4.0 (`gi.require_version("Gtk", "4.0")`) |
 | libadwaita | 1 (`gi.require_version("Adw", "1")`) |
 | WebKitGTK | 6.0 / 2.52.3 (`gi.require_version("WebKit", "6.0")`) |
+| GPU | Intel Arc — Arrow Lake-P (old box) / Meteor Lake-P + NVIDIA RTX 500 Ada hybrid (`salento`, since 2026-08) — both on `i915` |
 
-System packages required: `gir1.2-webkit-6.0`, GTK4, libadwaita, Python 3.
+System packages required: `gir1.2-webkit-6.0`, GTK4, libadwaita, Python 3,
+`intel-media-va-driver-non-free` (VA-API hardware video decode on Intel Arc —
+without it WebKit software-decodes all video; installed system-wide).
+
+Current box (`salento`, 2026-08): Core Ultra 7 155H, Meteor Lake-P Arc iGPU
+(`8086:7d55`, boot-VGA, `i915`) + NVIDIA RTX 500 Ada (`10de:28ba`, driver
+595 open), eDP-1 3840×2400 @2×, DP-1 4K @1.25×, GNOME 50.1, GTK 4.22, Mesa
+26.0.8. The playbook's §4 GPU notes were written against the single-GPU
+Arrow Lake-P box unless they say otherwise.
 
 ## Common Commands
 
@@ -153,6 +162,14 @@ feature would need its own selector for the image-only input.
    not `file://`.
 4. `finished` fires after `failed` too — the failed handler marks the download
    to prevent double notification.
+5. **In-window indicator + duplicate guard** (playbook §3 #33, ported from
+   slack 2026-08-26): WebView inside an `Adw.ToastOverlay`; a persistent
+   toast lists in-flight downloads with progress bars and cancel buttons,
+   HIGH-priority toasts announce completion ("Show in Files") / failure /
+   cancellation, and a `download-started` for a URL already in flight is
+   cancelled instead of saving `name (2).ext`.
+6. `--test` mode downloads under `$WHATSAPP_TEST_DIR/downloads`; state dump
+   exposes `dl_active` / `dl_dupes`, exercised by the e2e's local HTTP server.
 
 ### Audio / Calls (implemented)
 1. `WebKit.WebsitePolicies(autoplay=ALLOW)` **passed to the WebView constructor**
@@ -193,9 +210,25 @@ Two symptoms, three theories tried, two were wrong. Final attribution:
    error` spam, `Indexed Database server` internal errors, truncated media,
    and the client dumping to the login screen (auth lives in IndexedDB).
    **That cluster is the fingerprint.** No fixed webkit2gtk available yet
-   (2.52.3 is still current); watch for the security update the playbook
+   (2.52.3 is still current — re-checked 2026-08-25: `2.52.3-0ubuntu0.26.04.3`
+   is an arm64 64K-page fix only); watch for the security update the playbook
    tracks. Session storage on disk survives crashes — restart before
    re-scanning the QR.
+
+3. **Blank/frozen window at launch, all processes idle, netproc holds zero
+   sockets and never opens a storage file (2026-08-30) = duplicate-key
+   corruption in the `model-storage` IndexedDB** (left by an unclean
+   shutdown): boot dies on `ConstraintError: Key already exists in the
+   object store … create on Table: chat` — visible only under `--dev`, so
+   diagnose with `./whatsapp.py --dev` and read the console *first*.
+   Fix **without logout**: stop the app, move the model-storage DB dir
+   (`storage/<hash>/<hash>/IndexedDB/<dbdir>`) aside, relaunch — the client
+   recreates it and re-syncs chats from the phone. Identify the dir by
+   reading `IDBDatabaseInfo` from each `IndexedDB.sqlite3` (sqlite,
+   `?immutable=1`); auth lives in `signal-storage`, which stays. Trap:
+   `pkill -f whatsapp\.py` self-matches a compound shell command that also
+   mentions the path — use the playbook §9 pattern and keep kill and
+   relaunch in separate commands.
 
 Service workers remain disabled (`enable_service_workers` config re-enables):
 239925 is real in-family (telegram, verified) even though it was NOT the cause
@@ -211,9 +244,24 @@ many active WebGL contexts", CSP `manifest-src` unrecognized.
   the same block pins `__EGL_VENDOR_LIBRARY_FILENAMES` to the Mesa ICD when
   the boot-VGA GPU is Mesa-driven — otherwise glvnd hands the surfaceless
   platform to NVIDIA and pages render on the dGPU (playbook #29, 2026-08-25).
+  **Verified live on `salento` 2026-08-25**: the running instance's
+  `WebKitWebProcess` holds `renderD128` only (no `renderD129`/`nvidia0`),
+  both env vars are in its `/proc/<pid>/environ`, and `nvidia-smi` lists no
+  WebKit context. Re-check after any driver/glvnd change with
+  `ls -l /proc/<WebKitWebProcess>/fd | grep -E 'dri|nvidia'` — inspect the
+  innermost bwrap child, the outer ones hold no render node. Open question:
+  Meteor Lake (Xe-LPG) may not have the Arrow Lake tiling bug at all, in
+  which case `WHATSAPP_FORCE_DMABUF=1` (plain GBM path, no pin needed) could
+  replace #29 here — needs a live A/B for shearing on window move/resize,
+  user-run, not headless-testable.
 - `set_enable_page_cache(False)` (playbook §4 #28 — bfcache parks documents
   with open IndexedDB connections and deadlocks the next page's `open()`;
   verified on Slack, preventative here).
+- `load-failed` retry + CacheStorage cap (playbook §7 #34, ported from slack
+  2026-09-18): a dead network process fails loads *internally* — no process
+  termination, error page forever. Retry allowed-domain failures (3 s, max 3);
+  never retry policy-change (downloads) or cancelled errors. CacheStorage
+  sized 15 s after startup, DOM cache cleared beyond 2 GB.
 - `web-process-terminated` → `reload()`, rate-limited to one per 10 s.
 - `Gio.bus_get_sync` wrapped in try/except — headless sessions have no bus;
   badge degrades instead of crashing at startup.

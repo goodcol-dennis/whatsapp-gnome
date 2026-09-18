@@ -7,6 +7,7 @@ import mimetypes
 import os
 import re
 import sys
+import threading
 import time
 from urllib.parse import unquote, urlparse
 
@@ -63,7 +64,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("WebKit", "6.0")
 
-from gi.repository import Gtk, Gdk, Adw, WebKit, GLib, Gio
+from gi.repository import Gtk, Gdk, Adw, WebKit, GLib, Gio, Pango
 
 
 DEV_LOGGING = "--dev" in sys.argv
@@ -151,7 +152,13 @@ def _load_user_agent():
 
 
 def _download_dir():
-    """XDG download dir, falling back to ~/Downloads when user-dirs are unset."""
+    """XDG download dir, falling back to ~/Downloads when user-dirs are unset.
+
+    Test mode downloads under the per-session test dir so the e2e suite can
+    exercise real downloads without writing into the user's Downloads folder.
+    """
+    if TEST_MODE:
+        return os.path.join(_TEST_DIR, "downloads")
     d = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
     return d or os.path.expanduser("~/Downloads")
 
@@ -453,6 +460,13 @@ class WhatsAppWindow(Adw.ApplicationWindow):
         # Track downloads for notifications
         self._network_session = network_session
         network_session.connect("download-started", self._on_download_started)
+        # In-flight downloads → their toast rows (see "Download indicator")
+        self._downloads = {}
+        self._download_dupes = 0
+        self._download_toast = None
+        self._download_box = None
+        # Prune a runaway service-worker cache before it breaks the next boot
+        GLib.timeout_add_seconds(15, self._check_cache_storage_size)
 
         policies = WebKit.WebsitePolicies(
             autoplay=WebKit.AutoplayPolicy.ALLOW,
@@ -545,6 +559,10 @@ class WhatsAppWindow(Adw.ApplicationWindow):
         # Recover from web-process crashes instead of showing a dead view
         self._last_crash_reload = 0.0
         self.webview.connect("web-process-terminated", self._on_web_process_terminated)
+        self._load_retry_attempts = 0
+        self._load_retry_pending = False
+        self.webview.connect("load-changed", self._on_load_changed)
+        self.webview.connect("load-failed", self._on_load_failed)
         # GNOME 50 no longer auto-clears notifications when the app gains
         # focus — withdraw ours when the user comes back to the window
         self.connect("notify::is-active", self._on_active_changed)
@@ -575,7 +593,10 @@ class WhatsAppWindow(Adw.ApplicationWindow):
 
         toolbar_view = Adw.ToolbarView()
         toolbar_view.add_top_bar(header)
-        toolbar_view.set_content(self.webview)
+        # Toast overlay hosts the in-window download indicator
+        self._toast_overlay = Adw.ToastOverlay()
+        self._toast_overlay.set_child(self.webview)
+        toolbar_view.set_content(self._toast_overlay)
 
         # Hide the header bar during HTML5 fullscreen (video calls, media
         # viewer) — otherwise it draws over the fullscreen content
@@ -680,6 +701,8 @@ class WhatsAppWindow(Adw.ApplicationWindow):
             f"ua={ua}\n"
             f"dl_dir={dl_dir}\n"
             f"dl_files={','.join(dl_files)}\n"
+            f"dl_active={len(self._downloads)}\n"
+            f"dl_dupes={self._download_dupes}\n"
         )
         # Atomic write so the e2e harness never reads a half-written dump
         # (playbook #31)
@@ -694,8 +717,10 @@ class WhatsAppWindow(Adw.ApplicationWindow):
 
     @staticmethod
     def _devlog(msg):
+        # stderr: alongside WebKit's console output, and captured by the e2e
+        # harness (stdout is not) so test failures include the app's log
         if DEV_LOGGING:
-            print(f"[paste] {msg}")
+            print(f"[paste] {msg}", file=sys.stderr, flush=True)
 
     def _on_paste_requested(self, _content_manager, _message):
         clipboard = self.get_clipboard()
@@ -940,13 +965,212 @@ class WhatsAppWindow(Adw.ApplicationWindow):
             self._last_crash_reload = now
             webview.reload()
 
+    def _on_load_changed(self, _webview, event):
+        if event == WebKit.LoadEvent.FINISHED:
+            self._load_retry_attempts = 0
+
+    # -- Load-failure recovery --
+    # When the network process dies mid-load (or the web process cannot get a
+    # connection to it), the web process fails the load internally: WebKit
+    # logs "WebKit encountered an internal error" and shows its error page,
+    # which otherwise sits there forever — the process respawns within
+    # seconds, so a short-delay retry lands. First seen on every launch once
+    # the production profile's CacheStorage reached 9.2 GB (2026-09-18).
+
+    def _on_load_failed(self, _webview, _event, failing_uri, error):
+        # Deliberate interruptions are not failures: a policy change is how
+        # every download navigation ends, and CANCELLED is a replaced load.
+        if error.matches(WebKit.policy_error_quark(),
+                         WebKit.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE):
+            return False
+        if error.matches(WebKit.network_error_quark(),
+                         WebKit.NetworkError.CANCELLED):
+            return False
+        host = urlparse(failing_uri or "").hostname or ""
+        if not self._is_allowed_domain(host):
+            return False
+        if self._load_retry_pending or self._load_retry_attempts >= 3:
+            return False  # persistent failure — let WebKit's error page show
+        self._load_retry_attempts += 1
+        self._load_retry_pending = True
+        self._devlog(
+            f"load failed ({error.message}), retry "
+            f"{self._load_retry_attempts}/3: {failing_uri[:100]}"
+        )
+        GLib.timeout_add_seconds(3, self._retry_failed_load, failing_uri)
+        return True  # suppress the error page while the retry is pending
+
+    def _retry_failed_load(self, failing_uri):
+        self._load_retry_pending = False
+        if not self.webview.is_loading():
+            self.webview.load_uri(failing_uri)
+        return False
+
+    # -- CacheStorage cap --
+    # The DOM Cache (service-worker CacheStorage) grows without bound; at
+    # 9.2 GB / 65k files the network process failed every load at boot. It
+    # is a cache — clearing is always safe, the page refills it. Sized in a
+    # thread shortly after startup; cleared through the data manager so the
+    # network process stays consistent.
+
+    CACHE_STORAGE_CAP = 2 * 1024**3
+
+    def _check_cache_storage_size(self):
+        def worker():
+            total = 0
+            for dirpath, _dirs, files in os.walk(DATA_DIR + "/cache/CacheStorage"):
+                for name in files:
+                    try:
+                        total += os.stat(os.path.join(dirpath, name)).st_size
+                    except OSError:
+                        continue
+                if total > self.CACHE_STORAGE_CAP:
+                    GLib.idle_add(self._clear_cache_storage, total)
+                    return
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _clear_cache_storage(self, total):
+        self._devlog(f"CacheStorage at {total} bytes — clearing")
+        manager = self._network_session.get_website_data_manager()
+        manager.clear([WebKit.WebsiteDataTypes.DOM_CACHE], 0, None, None)
+        return False
+
     # -- Downloads --
 
     def _on_download_started(self, _session, download):
-        self._devlog(f"download started: {download.get_request().get_uri()[:100]}")
+        request = download.get_request()
+        uri = (request.get_uri() if request else None) or ""
+        self._devlog(f"download started: {uri[:100]}")
+        if uri and any(self._download_uri(d) == uri for d in self._downloads):
+            # A second click on a link that is already downloading. Without
+            # this guard every click saves another copy as "name (2).ext".
+            self._devlog("duplicate download suppressed")
+            self._download_dupes += 1
+            download.cancel()
+            self._flag_duplicate_download(uri)
+            return
         download.connect("decide-destination", self._on_download_decide_dest, _download_dir())
+        download.connect("created-destination", self._on_download_created_dest)
+        download.connect("received-data", self._on_download_progress)
         download.connect("finished", self._on_download_finished)
         download.connect("failed", self._on_download_failed)
+        self._add_download_row(download, uri)
+
+    # -- Download indicator --
+    # A persistent in-window toast lists every download in flight with a
+    # progress bar and a cancel button. Without it nothing shows that a click
+    # did anything until the completion notification, so a big file gets
+    # clicked — and saved — several times over.
+
+    @staticmethod
+    def _download_uri(download):
+        request = download.get_request()
+        return (request.get_uri() if request else None) or ""
+
+    def _add_download_row(self, download, uri):
+        name = os.path.basename(urlparse(uri).path) or "File"
+        label = Gtk.Label(label=name, xalign=0, max_width_chars=48,
+                          ellipsize=Pango.EllipsizeMode.MIDDLE)
+        bar = Gtk.ProgressBar(show_text=True, text="Starting…")
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        text.append(label)
+        text.append(bar)
+        cancel = Gtk.Button(icon_name="process-stop-symbolic", tooltip_text="Cancel download")
+        cancel.add_css_class("flat")
+        cancel.connect("clicked", self._on_download_cancel_clicked, download)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.append(text)
+        row.append(cancel)
+        download._ui = (label, bar)
+        download._last_ui_update = 0.0
+        self._downloads[download] = row
+        self._show_download_toast()
+
+    def _remove_download_row(self, download):
+        row = self._downloads.pop(download, None)
+        if row is None:
+            return
+        if self._download_box is not None and row.get_parent() is self._download_box:
+            self._download_box.remove(row)
+        if not self._downloads and self._download_toast is not None:
+            self._download_toast.dismiss()
+
+    def _show_download_toast(self):
+        if self._download_toast is not None:
+            return
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        heading = Gtk.Label(label="Downloads", xalign=0)
+        heading.add_css_class("heading")
+        box.append(heading)
+        for row in self._downloads.values():
+            box.append(row)
+        toast = Adw.Toast(timeout=0)  # stays until every download is done
+        toast.set_custom_title(box)
+        toast.connect("dismissed", self._on_download_toast_dismissed)
+        self._download_toast = toast
+        self._download_box = box
+        self._toast_overlay.add_toast(toast)
+
+    def _on_download_toast_dismissed(self, _toast):
+        # Rows must be parentless before a later toast can adopt them again
+        if self._download_box is not None:
+            for row in self._downloads.values():
+                if row.get_parent() is self._download_box:
+                    self._download_box.remove(row)
+        self._download_toast = None
+        self._download_box = None
+
+    def _flag_duplicate_download(self, uri):
+        """Show that the repeat click was ignored: re-surface the toast and
+        mark the matching row for a few seconds."""
+        for download in self._downloads:
+            if self._download_uri(download) != uri:
+                continue
+            label, _bar = download._ui
+            base = label.get_label()
+            suffix = " — already downloading"
+            if not base.endswith(suffix):
+                label.set_label(base + suffix)
+                GLib.timeout_add(3000, lambda: (label.set_label(base), False)[1])
+            break
+        self._show_download_toast()
+
+    def _on_download_cancel_clicked(self, _button, download):
+        download._cancelled = True
+        download.cancel()
+
+    def _on_download_created_dest(self, download, destination):
+        label, _bar = download._ui
+        label.set_label(os.path.basename(destination))
+
+    def _on_download_progress(self, download, _length):
+        now = time.monotonic()
+        if now - download._last_ui_update < 0.1:
+            return  # received-data fires per chunk; 10 Hz is plenty for a bar
+        download._last_ui_update = now
+        _label, bar = download._ui
+        received = download.get_received_data_length()
+        response = download.get_response()
+        total = response.get_content_length() if response else 0
+        if total > 0:
+            frac = min(received / total, 1.0)
+            bar.set_fraction(frac)
+            bar.set_text(f"{GLib.format_size(received)} of {GLib.format_size(total)}"
+                         f" · {int(frac * 100)}%")
+        else:
+            bar.pulse()
+            bar.set_text(GLib.format_size(received))
+
+    def _on_show_download_clicked(self, _toast, dest):
+        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(dest))
+        launcher.open_containing_folder(self, None, self._on_show_download_done)
+
+    def _on_show_download_done(self, launcher, result):
+        try:
+            launcher.open_containing_folder_finish(result)
+        except GLib.Error as e:
+            self._devlog(f"open containing folder failed: {e.message}")
 
     # WhatsApp blob: downloads often arrive with no file extension — map the
     # response MIME to one (preferred names first, mimetypes as fallback).
@@ -985,6 +1209,7 @@ class WhatsAppWindow(Adw.ApplicationWindow):
         # WebKitDownload emits finished after failed too — don't double-notify
         if getattr(download, "_failed", False):
             return
+        self._remove_download_row(download)
         dest = download.get_destination() or ""
         filename = os.path.basename(dest) if dest else "File"
         self._devlog(f"download finished: {filename}")
@@ -995,15 +1220,31 @@ class WhatsAppWindow(Adw.ApplicationWindow):
             # No explicit default action — GNotification falls back to
             # activating the app, which presents the window
             app.send_notification(None, notif)
+        # HIGH priority shows at once, parking the progress toast meanwhile
+        toast = Adw.Toast(title=f"Downloaded {filename}", timeout=6,
+                          priority=Adw.ToastPriority.HIGH)
+        if dest:
+            toast.set_button_label("Show in Files")
+            toast.connect("button-clicked", self._on_show_download_clicked, dest)
+        self._toast_overlay.add_toast(toast)
 
     def _on_download_failed(self, download, error):
         download._failed = True
+        self._remove_download_row(download)
+        if getattr(download, "_cancelled", False):
+            self._devlog("download cancelled")
+            self._toast_overlay.add_toast(Adw.Toast(
+                title="Download cancelled", timeout=3, priority=Adw.ToastPriority.HIGH))
+            return
         self._devlog(f"download failed: {error}")
         app = self.get_application()
         if app:
             notif = Gio.Notification.new("Download failed")
             notif.set_body(str(error))
             app.send_notification(None, notif)
+        self._toast_overlay.add_toast(Adw.Toast(
+            title=f"Download failed: {error.message}", timeout=6,
+            priority=Adw.ToastPriority.HIGH))
 
     # -- New window requests (target="_blank") --
 
