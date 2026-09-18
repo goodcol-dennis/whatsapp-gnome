@@ -40,6 +40,7 @@ impl Harness {
         let session = Session::builder(&app)
             .arg("--test")
             .env("WHATSAPP_TEST_DIR", &test_dir)
+            .env("WHATSAPP_CACHE_CAP", "1024")
             .stderr_to_file(test_dir.join("app-stderr.log"))
             .expect("stderr redirect failed")
             .spawn()
@@ -193,6 +194,22 @@ fn full_scenario() {
     assert!(files.contains("narkina-download.bin"), "file should land in dl_dir, got '{files}'");
     assert!(!files.contains("narkina-download (2).bin"), "duplicate must not be saved, got '{files}'");
     assert_alive(&mut h, "app after downloads");
+
+    // ── P2c: CacheStorage cap ───────────────────────────────────
+    // Cap lowered to 1 KB via the env override; a 4 KB seed file must trip
+    // the size check and invoke the DOM-cache clear (counted in the state).
+    // Guards the PyGObject clear() call — a flags-in-a-list TypeError
+    // shipped once because nothing exercised the over-cap branch.
+    h.send_cmd(&["seed-cache"]);
+    h.session.sleep(Duration::from_millis(300));
+    h.send_cmd(&["check-cache"]);
+    h.session.sleep(Duration::from_millis(1500));
+    let clears = h.state("cache_clears");
+    assert!(
+        clears.parse::<i32>().unwrap_or(0) >= 1,
+        "cache cap should have triggered a DOM-cache clear, got '{clears}'; app stderr:\n{}",
+        h.app_log()
+    );
 
     // ── P2: zoom ────────────────────────────────────────────────
     let zoom_before = h.state("zoom");

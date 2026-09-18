@@ -14,48 +14,49 @@ from urllib.parse import unquote, urlparse
 _MESA_EGL_ICD = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
 
 
-def _primary_gpu_is_mesa_driven():
-    """True when the boot VGA device — the GPU the compositor scans out on —
-    is bound to a kernel driver Mesa can drive (i915/xe/amdgpu…); False on an
-    NVIDIA-primary box or when sysfs is unreadable."""
+def _boot_vga_gpu():
+    """(vendor, device, driver) of the boot VGA GPU — the one the compositor
+    scans out on — e.g. ("0x8086", "0x7d51", "i915"); empty strings when
+    sysfs is unreadable."""
     drm = "/sys/class/drm"
     try:
         cards = [c for c in os.listdir(drm) if c.startswith("card") and "-" not in c]
     except OSError:
-        return False
+        return ("", "", "")
     for card in cards:
         dev = os.path.join(drm, card, "device")
         try:
             with open(os.path.join(dev, "boot_vga")) as f:
                 if f.read().strip() != "1":
                     continue
-            return os.path.basename(os.readlink(os.path.join(dev, "driver"))) != "nvidia"
+            with open(os.path.join(dev, "vendor")) as f:
+                vendor = f.read().strip()
+            with open(os.path.join(dev, "device")) as f:
+                device = f.read().strip()
+            driver = os.path.basename(os.readlink(os.path.join(dev, "driver")))
+            return (vendor, device, driver)
         except OSError:
             continue
-    return False
+    return ("", "", "")
 
 
-# Arrow Lake-P dmabuf shearing (playbook §4 #29): with the GPU on i915, GBM
-# mis-negotiates dmabuf tiling modifiers and frames arrive sheared into
-# diagonal bands — in every WebKitGTK app (reproduced in stock GNOME Web).
-# Disabling only GBM sidesteps the bug while keeping the zero-copy dmabuf
-# path; WEBKIT_DISABLE_DMABUF_RENDERER would also fix it but costs noticeable
-# input latency. Must be set before the web process spawns, hence before gi.
-# WHATSAPP_FORCE_DMABUF=1 disables this guard (to re-test the hardware).
-if os.environ.get("WHATSAPP_FORCE_DMABUF") != "1":
+# Dmabuf workaround matrix (playbook §4 #29). The Arrow Lake-P iGPU
+# (8086:7d51) on i915 mis-negotiates dmabuf tiling modifiers through GBM and
+# shears frames into diagonal bands, so on that GPU — and only that GPU — the
+# web process runs WebKit's surfaceless EGL path
+# (WEBKIT_DMABUF_RENDERER_DISABLE_GBM=1, plus a Mesa ICD pin so glvnd cannot
+# hand the surfaceless platform to the NVIDIA driver on a hybrid box).
+# Everywhere else the stock GBM path runs: correct modifier negotiation, and
+# none of the surfaceless path's dmabuf fd leak (~30 fds/h in the web process
+# until EMFILE kills it — playbook §4 #29, scoped 2026-09-18).
+# WHATSAPP_FORCE_DMABUF=1  → stock GBM path everywhere (bypass the workaround).
+# WHATSAPP_DISABLE_GBM=1   → force the workaround on any box (shearing regression).
+_GPU_VENDOR, _GPU_DEVICE, _GPU_DRIVER = _boot_vga_gpu()
+_SHEARING_GPU = _GPU_DRIVER == "i915" and (_GPU_VENDOR, _GPU_DEVICE) == ("0x8086", "0x7d51")
+if os.environ.get("WHATSAPP_FORCE_DMABUF") != "1" and (
+        _SHEARING_GPU or os.environ.get("WHATSAPP_DISABLE_GBM") == "1"):
     os.environ.setdefault("WEBKIT_DMABUF_RENDERER_DISABLE_GBM", "1")
-    # Hybrid-graphics cost of that knob (found 2026-08-25, Meteor Lake + NVIDIA
-    # RTX 500 laptop): without GBM the web process opens a *surfaceless* EGL
-    # display, and glvnd hands that platform to the first vendor ICD that
-    # advertises it — NVIDIA's (10_nvidia.json sorts before 50_mesa.json). Pages
-    # then render on the discrete GPU while GNOME composites on the iGPU, and
-    # every 4K frame crosses PCIe: severe slowness, dGPU never sleeps. Pin the
-    # Mesa ICD so surfaceless lands on the compositor's GPU (Mesa skips render
-    # nodes it has no driver for). Only when that GPU is Mesa-driven — on an
-    # NVIDIA-primary box the pin would strand WebKit on llvmpipe. No-op on a
-    # single-GPU Intel box (playbook #29). The GBM path needs no pin: it opens
-    # the compositor's own render node, which NVIDIA's ICD declines.
-    if os.path.exists(_MESA_EGL_ICD) and _primary_gpu_is_mesa_driven():
+    if os.path.exists(_MESA_EGL_ICD) and _GPU_DRIVER != "nvidia":
         os.environ.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", _MESA_EGL_ICD)
 
 import gi
@@ -463,6 +464,7 @@ class WhatsAppWindow(Adw.ApplicationWindow):
         # In-flight downloads → their toast rows (see "Download indicator")
         self._downloads = {}
         self._download_dupes = 0
+        self._cache_clears = 0
         self._download_toast = None
         self._download_box = None
         # Prune a runaway service-worker cache before it breaks the next boot
@@ -682,6 +684,13 @@ class WhatsAppWindow(Adw.ApplicationWindow):
             self.webview.evaluate_javascript(data, -1, None, None, None, None, None)
         elif cmd == "paste":
             self._on_paste_requested(None, None)
+        elif cmd == "seed-cache":
+            seed_dir = DATA_DIR + "/cache/CacheStorage"
+            os.makedirs(seed_dir, exist_ok=True)
+            with open(seed_dir + "/seed.bin", "wb") as f:
+                f.write(b"\0" * 4096)
+        elif cmd == "check-cache":
+            self._check_cache_storage_size()
         return True
 
     def _on_dump_state(self, _widget=None, _args=None):
@@ -703,6 +712,7 @@ class WhatsAppWindow(Adw.ApplicationWindow):
             f"dl_files={','.join(dl_files)}\n"
             f"dl_active={len(self._downloads)}\n"
             f"dl_dupes={self._download_dupes}\n"
+            f"cache_clears={self._cache_clears}\n"
         )
         # Atomic write so the e2e harness never reads a half-written dump
         # (playbook #31)
@@ -1013,7 +1023,7 @@ class WhatsAppWindow(Adw.ApplicationWindow):
     # thread shortly after startup; cleared through the data manager so the
     # network process stays consistent.
 
-    CACHE_STORAGE_CAP = 2 * 1024**3
+    CACHE_STORAGE_CAP = int(os.environ.get("WHATSAPP_CACHE_CAP", 2 * 1024**3))
 
     def _check_cache_storage_size(self):
         def worker():
@@ -1033,7 +1043,10 @@ class WhatsAppWindow(Adw.ApplicationWindow):
     def _clear_cache_storage(self, total):
         self._devlog(f"CacheStorage at {total} bytes — clearing")
         manager = self._network_session.get_website_data_manager()
-        manager.clear([WebKit.WebsiteDataTypes.DOM_CACHE], 0, None, None)
+        # Flags value passed bare — a list raises TypeError in PyGObject
+        manager.clear(WebKit.WebsiteDataTypes.DOM_CACHE, 0, None, None)
+        # Counted after the call so the e2e cap test fails if clear() raises
+        self._cache_clears += 1
         return False
 
     # -- Downloads --

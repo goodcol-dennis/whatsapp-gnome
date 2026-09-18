@@ -238,12 +238,12 @@ attributes rejected (WhatsApp's progress-ring UI, Chrome-only syntax), "too
 many active WebGL contexts", CSP `manifest-src` unrecognized.
 
 ### Robustness (implemented)
-- `WEBKIT_DMABUF_RENDERER_DISABLE_GBM=1` set before `import gi` (playbook §4
-  #29 — Arrow Lake-P dmabuf shearing on i915; `WHATSAPP_FORCE_DMABUF=1`
-  bypasses the guard to re-test the hardware). On hybrid Intel+NVIDIA boxes
-  the same block pins `__EGL_VENDOR_LIBRARY_FILENAMES` to the Mesa ICD when
-  the boot-VGA GPU is Mesa-driven — otherwise glvnd hands the surfaceless
-  platform to NVIDIA and pages render on the dGPU (playbook #29, 2026-08-25).
+- Playbook §4 #29, scoped 2026-09-18: `WEBKIT_DMABUF_RENDERER_DISABLE_GBM=1`
+  (+ Mesa EGL-ICD pin) is applied **only when the boot-VGA GPU is Arrow
+  Lake-P `8086:7d51` on i915** — the surfaceless path it selects leaks
+  dmabuf fds (~30/h; a web process died at the 1024-fd limit 2026-09-17).
+  Everywhere else the stock GBM path runs. `WHATSAPP_DISABLE_GBM=1` forces
+  the workaround; `WHATSAPP_FORCE_DMABUF=1` forces the stock path.
   **Verified live on `salento` 2026-08-25**: the running instance's
   `WebKitWebProcess` holds `renderD128` only (no `renderD129`/`nvidia0`),
   both env vars are in its `/proc/<pid>/environ`, and `nvidia-smi` lists no
