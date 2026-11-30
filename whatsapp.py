@@ -2,10 +2,12 @@
 """WhatsApp Web — native GTK4/WebKitGTK wrapper for GNOME."""
 
 import base64
+import hashlib
 import json
 import mimetypes
 import os
 import re
+import resource
 import sys
 import threading
 import time
@@ -59,6 +61,101 @@ if os.environ.get("WHATSAPP_FORCE_DMABUF") != "1" and (
     if os.path.exists(_MESA_EGL_ICD) and _GPU_DRIVER != "nvidia":
         os.environ.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", _MESA_EGL_ICD)
 
+# Video frames off the DMABuf video sink. With it, VA-API frames reach the
+# page as external-OES GL textures that cannot be mapped back to memory, so
+# every frame grab (canvas drawImage — how WhatsApp makes video previews)
+# fails: "Cannot map External OES textures" / "failed to map video frame
+# plane 0", striped garbage thumbnails (2026-10-14, salento). WebKitGTK
+# 2.46.1 shipped this sink disabled by default for its fd leaks; 2.52 has
+# it on again. WHATSAPP_DMABUF_VIDEO_SINK=1 restores the stock sink.
+if os.environ.get("WHATSAPP_DMABUF_VIDEO_SINK") != "1":
+    os.environ.setdefault("WEBKIT_GST_DMABUF_SINK_DISABLED", "1")
+
+# No GL video sink either (2026-11-11, salento, live A/B). With the GL sink
+# (glupload → glcolorconvert → appsink in WebKit's GL context) every blob:
+# video that WhatsApp seeks right after load — the thumbnail seek to 1 s that
+# precedes every chat GIF and status — prerolls, starts the seek and never
+# finishes it; WhatsApp's own 20 s watchdog then fails the element (console
+# "video-load-timeout", HTMLMediaElement FormatError). The GIF-picker previews
+# (https:, never seeked) played through the same sink. WebKit's fallback sink
+# (webkitvideosink: system-memory frames, WebKit uploads them itself) plays
+# them all; CPU cost is negligible at WhatsApp's video sizes. Upstream has the
+# same family of reports (bugs.webkit.org 260654: "videos simply don't play"
+# with the GL sink). WHATSAPP_GL_VIDEO_SINK=1 restores the GL sink.
+if os.environ.get("WHATSAPP_GL_VIDEO_SINK") != "1":
+    os.environ.setdefault("WEBKIT_GST_DISABLE_GL_SINK", "1")
+
+# A locally built, patched GStreamer plugin takes precedence over the system
+# copy of the same plugin: the registry keeps the first file it sees per
+# basename and scans GST_PLUGIN_PATH first. WebKit's sandbox binds the
+# GST_PLUGIN_PATH directories read-only into the web process, and the
+# registry file's directory read-write. Used for the decodebin3 fix in
+# gst-patches/ (interleaved MP4 preroll deadlock); an empty or missing
+# directory changes nothing. WHATSAPP_SYSTEM_GST_PLUGINS=1 ignores it;
+# WHATSAPP_GST_PLUGIN_DIR points elsewhere (the e2e harness runs the app with
+# an isolated HOME and passes the real directory this way).
+# The directory is shared with the slack and telegram wrappers (same engine,
+# same bugs); gst-patches/build-playback-plugin.sh installs there.
+_GST_PLUGIN_DIR = os.environ.get("WHATSAPP_GST_PLUGIN_DIR") or os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "webkit-gst-plugins")
+if os.environ.get("WHATSAPP_SYSTEM_GST_PLUGINS") != "1" and any(
+        name.endswith(".so") for name in (
+            os.listdir(_GST_PLUGIN_DIR) if os.path.isdir(_GST_PLUGIN_DIR) else ())):
+    os.environ["GST_PLUGIN_PATH"] = os.pathsep.join(
+        p for p in (_GST_PLUGIN_DIR, os.environ.get("GST_PLUGIN_PATH")) if p)
+    # A private registry: the plugin set differs from the rest of the desktop,
+    # and a shared cache would be rewritten on every alternate launch.
+    os.environ.setdefault("GST_REGISTRY", os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+        "whatsapp-web", "gstreamer-registry.bin"))
+    os.makedirs(os.path.dirname(os.environ["GST_REGISTRY"]), exist_ok=True)
+
+# Audio-sink fallthrough deadlock (gdb, 2026-11-10). WebKit's sandbox exposes
+# only the PulseAudio socket, so whenever pulsesink cannot connect (no
+# server, a PipeWire restart, a headless session) autoaudiosink walks the
+# remaining sinks on the web process's main thread, inside
+# gst_element_change_state: alsasink fails fast (-112), but openalsink →
+# ALSA → pipewire-alsa blocks forever in _snd_pcm_pipewire_open's error path
+# (pw_thread_loop_stop joining a thread that never exits). That is the
+# "media deadlock" the hang watchdog recovers from. None of these sinks can
+# work inside the sandbox anyway (no PipeWire socket; ALSA's default device
+# *is* PipeWire), so rank them out: autoaudiosink then falls back to a
+# silent fakesink instead of blocking. WHATSAPP_AUDIO_SINK_FALLBACK=1 keeps
+# the stock ranks; an existing GST_PLUGIN_FEATURE_RANK is kept and extended.
+_NO_FALLBACK_AUDIO_SINKS = "openalsink:0,jackaudiosink:0,oss4sink:0,osssink:0,alsasink:0"
+if os.environ.get("WHATSAPP_AUDIO_SINK_FALLBACK") != "1":
+    os.environ["GST_PLUGIN_FEATURE_RANK"] = ",".join(
+        v for v in (os.environ.get("GST_PLUGIN_FEATURE_RANK"), _NO_FALLBACK_AUDIO_SINKS) if v)
+
+# Software H.264 decoding (2026-11-11). With the GL sink gone (above) decoded
+# frames are copied to system memory anyway, which turns the VA-API decoder
+# into a GPU round trip for nothing; WhatsApp's videos are at most 720p and
+# trivially decoded on the CPU. Inside the sandbox the va plugin also probes
+# the NVIDIA render node on every pipeline ("vaInitialize: unknown libva
+# error"). This is the configuration the live A/B of 2026-11-11 was verified
+# with; WHATSAPP_HW_VIDEO_DECODE=1 restores the stock decoder ranks.
+if os.environ.get("WHATSAPP_HW_VIDEO_DECODE") != "1":
+    os.environ["GST_PLUGIN_FEATURE_RANK"] = ",".join(
+        v for v in ("vah264dec:0", os.environ.get("GST_PLUGIN_FEATURE_RANK")) if v)
+
+# Raise the fd soft limit before WebKit spawns its processes (they inherit
+# it through bwrap). GNOME starts apps with systemd's default soft limit of
+# 1024. Every GIF — WhatsApp GIFs are H.264 MP4 <video>s, VA-API decoded —
+# holds dmabufs plus render-node and GStreamer fds, and a <video> React
+# removes keeps them until JS GC collects it (~3 fds per GIF per panel
+# re-render), so browsing GIFs took the web process past 1024 and it aborted
+# on EMFILE ("Creating pipes for GWakeup: Too many open files", 2026-10-13).
+# GLib and WebKit poll() rather than select(), so fds above 1024 are safe.
+FD_SOFT_LIMIT = 65536
+try:
+    _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    _want = FD_SOFT_LIMIT if _hard == resource.RLIM_INFINITY else min(FD_SOFT_LIMIT, _hard)
+    if _soft != resource.RLIM_INFINITY and _soft < _want:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (_want, _hard))
+except (OSError, ValueError):
+    pass  # keep the inherited limit rather than fail to start
+
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -86,6 +183,12 @@ CONFIG_FILE = DATA_DIR + "/config.json"
 _TEST_DIR = os.environ.get("WHATSAPP_TEST_DIR", "/tmp")
 TEST_INPUT_FILE = _TEST_DIR + "/whatsapp-test-input.txt"
 TEST_STATE_FILE = _TEST_DIR + "/whatsapp-test-state.txt"
+TEST_FDWATCH_FILE = _TEST_DIR + "/whatsapp-test-fdwatch.txt"
+# --dev only: copy every blob: media the page loads into this directory
+# (debug-live.sh --capture), so a file that fails to demux can be examined
+# with ffprobe / gst-launch outside the browser. Off unless both are set.
+MEDIA_CAPTURE_DIR = os.environ.get("WHATSAPP_CAPTURE_MEDIA_DIR") if DEV_LOGGING else None
+MEDIA_CAPTURE_MAX_BYTES = 500 * 1024 * 1024
 WHATSAPP_URL = "https://web.whatsapp.com"
 WHATSAPP_DOMAINS = ("whatsapp.com", "whatsapp.net")
 DEFAULT_ZOOM = 1.0
@@ -132,6 +235,24 @@ def _load_config(key, default):
         return default
 
 
+def _memory_limit_mb():
+    """Web-process memory budget (MB) for WebKit.MemoryPressureSettings:
+    WHATSAPP_MEMORY_LIMIT_MB, else config "memory_limit_mb", else 15 GB on
+    machines with more than 16 GB RAM and 7 GB otherwise (Apple's sizing of
+    the same limit), capped at 90 % of RAM. 0 = WebKit's own default."""
+    override = os.environ.get("WHATSAPP_MEMORY_LIMIT_MB")
+    if override is None:
+        override = _load_config("memory_limit_mb", None)
+    if override is not None:
+        try:
+            return max(0, int(override))
+        except (TypeError, ValueError):
+            pass
+    ram_mb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+    limit = 15 * 1024 if ram_mb > 16 * 1024 else 7 * 1024
+    return min(limit, ram_mb * 9 // 10)
+
+
 def _set_webkit_feature(settings, identifier, enabled):
     """Toggle a WebKit runtime feature by identifier. Returns True if applied."""
     features = WebKit.Settings.get_all_features()
@@ -163,6 +284,106 @@ def _download_dir():
     d = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
     return d or os.path.expanduser("~/Downloads")
 
+
+def _web_process_pids():
+    """PIDs of this app's WebKitWebProcess children — found by walking /proc
+    for descendants (the real process sits under two bwrap layers)."""
+    parents = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                # comm may contain spaces/parens — split after the last ')'
+                parents[int(pid)] = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+    me = os.getpid()
+    pids = []
+    for pid in parents:
+        p = pid
+        while p > 1 and p != me:
+            p = parents.get(p, 0)
+        if p != me:
+            continue
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                if f.read().strip() == "WebKitWebProces":
+                    pids.append(pid)
+        except OSError:
+            continue
+    return pids
+
+
+def _web_process_fd_stats():
+    """(open fds, soft fd limit) of this app's busiest WebKitWebProcess.
+    Test-mode diagnostics only; (-1, -1) when none is found."""
+    best = (-1, -1)
+    for pid in _web_process_pids():
+        try:
+            fds = len(os.listdir(f"/proc/{pid}/fd"))
+            with open(f"/proc/{pid}/limits") as f:
+                line = next(l for l in f if l.startswith("Max open files"))
+            limit = int(line.split()[3])
+        except (OSError, StopIteration, ValueError):
+            continue
+        best = max(best, (fds, limit))
+    return best
+
+
+def _web_process_traced():
+    """True when a debugger holds one of this app's web processes (TracerPid
+    in /proc/<pid>/status). A ptrace-stopped process cannot answer WebKit's
+    responsiveness ping; killing it would discard the very capture
+    `debug-live.sh --trace` is waiting for."""
+    for pid in _web_process_pids():
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("TracerPid:"):
+                        if int(line.split()[1]) != 0:
+                            return True
+                        break
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+# --dev + WHATSAPP_CAPTURE_MEDIA_DIR only: hand every blob: media source the
+# page loads to the native side (fetch of the page's own blob URL, no API
+# patched — rule 6). `loadstart` is caught in the capture phase because
+# media events don't bubble; the retry covers <source>-child selection,
+# where currentSrc is set a moment after loadstart.
+MEDIA_CAPTURE_JS = """
+(function() {
+    const seen = new Set();
+    const grab = (el, retry) => {
+        if (!el || (el.localName !== 'video' && el.localName !== 'audio')) return;
+        const src = el.currentSrc || el.src || '';
+        if (!src.startsWith('blob:')) {
+            if (retry) setTimeout(() => grab(el, false), 500);
+            return;
+        }
+        if (seen.has(src)) return;
+        seen.add(src);
+        fetch(src).then(r => r.blob()).then(b => new Promise((res, rej) => {
+            const fr = new FileReader();
+            fr.onload = () => res(fr.result);
+            fr.onerror = () => rej(fr.error);
+            fr.readAsDataURL(b);
+        })).then(dataUrl => {
+            const comma = dataUrl.indexOf(',');
+            window.webkit.messageHandlers.mediaCapture.postMessage(JSON.stringify({
+                tag: el.localName,
+                type: dataUrl.slice(5, dataUrl.indexOf(';')),
+                data: dataUrl.slice(comma + 1),
+            }));
+        }).catch(e => console.log('[capture] ' + src + ' failed: ' + e));
+    };
+    document.addEventListener('loadstart', e => grab(e.target, true), true);
+    document.querySelectorAll('video, audio').forEach(el => grab(el, true));
+})();
+"""
 
 # JavaScript injected to bridge GTK clipboard into WhatsApp Web.
 # Strategy: intercept the paste event, then inject via a synthetic drop on the
@@ -428,6 +649,116 @@ PASTE_BRIDGE_JS = """
 })();
 """
 
+# WebKitGTK 2.52 plays a blob: URL with preload=auto through a 2 MB queue2
+# ring buffer (MediaPlayerPrivateGStreamer::configureElement), which serves
+# stale bytes once qtdemux reads out of order — interleaved A/V, or
+# WhatsApp's thumbnail seek to 1 s and back. WhatsApp plays every decrypted
+# video and voice note from a blob, so the result is garbage AAC, misframed
+# H.264 (grey smearing, blocky frames) and statuses stuck loading
+# (2026-10-14). preload=metadata skips the ring buffer; playing still loads
+# the whole file. This sets an attribute and patches no API (rule 6). A
+# detached <video> never reaches the observer, so those keep the default.
+MEDIA_PRELOAD_JS = """
+(function() {
+    const fix = (el) => {
+        if ((el.localName === 'video' || el.localName === 'audio')
+                && el.getAttribute('preload') !== 'metadata') {
+            el.setAttribute('preload', 'metadata');
+        }
+    };
+    const scan = (node) => {
+        if (node.nodeType !== 1) return;
+        fix(node);
+        node.querySelectorAll('video, audio').forEach(fix);
+    };
+    new MutationObserver((mutations) => {
+        for (const m of mutations) {
+            if (m.type === 'attributes') fix(m.target);
+            else m.addedNodes.forEach(scan);
+        }
+    }).observe(document, {
+        childList: true, subtree: true,
+        attributes: true, attributeFilter: ['preload'],
+    });
+})();
+"""
+
+# --dev only: a playback health line every 4 s on the page console, so a
+# live diagnostic run shows whether GIFs/videos actually advance. Observes
+# only; patches nothing (rule 6). "stalled" = playing but currentTime did not
+# move since the previous sample.
+MEDIA_STATS_JS = """
+(function() {
+    const seen = new WeakMap();
+    const note = (el) => {
+        let r = seen.get(el);
+        if (!r) {
+            r = {t0: performance.now(), first: -1, last: -1};
+            seen.set(el, r);
+            el.addEventListener('playing', () => {
+                if (r.first < 0) r.first = performance.now() - r.t0;
+            }, {once: true});
+        }
+        return r;
+    };
+    setInterval(() => {
+        const els = [...document.querySelectorAll('video, audio')];
+        let playing = 0, stalled = 0, gifs = 0, blobs = 0, errors = 0;
+        const firsts = [];
+        for (const el of els) {
+            const r = note(el);
+            if (el.loop && el.autoplay) gifs++;
+            if ((el.currentSrc || el.src || '').startsWith('blob:')) blobs++;
+            if (el.error) errors++;
+            if (!el.paused && !el.ended && el.readyState > 2) {
+                playing++;
+                if (r.last >= 0 && Math.abs(el.currentTime - r.last) < 0.01) stalled++;
+            }
+            r.last = el.currentTime;
+            if (r.first >= 0) firsts.push(r.first);
+        }
+        const first = firsts.length
+            ? Math.round(firsts.reduce((a, b) => a + b, 0) / firsts.length) : -1;
+        console.log(`[media] videos=${els.length} playing=${playing} stalled=${stalled}`
+            + ` gifs=${gifs} blobs=${blobs} errors=${errors} firstplay_ms=${first}`
+            + ` vis=${document.visibilityState}`);
+    }, 4000);
+    // Per-element event trace for blob media: media events don't bubble, but
+    // capture-phase listeners on the document see them for every attached
+    // element. Shows what a stuck element got (and what it never got).
+    const ids = new WeakMap();
+    let nextId = 1;
+    const trace = (ev) => {
+        const el = ev.target;
+        if (!(el instanceof HTMLMediaElement)) return;
+        if (!(el.currentSrc || el.src || '').startsWith('blob:')) return;
+        if (!ids.has(el)) ids.set(el, {id: nextId++, t0: performance.now(), tu: 0});
+        const r = ids.get(el);
+        if (ev.type === 'timeupdate' && ++r.tu > 3) return;
+        console.log(`[media-ev] #${r.id} +${Math.round(performance.now() - r.t0)}ms`
+            + ` ${ev.type} rs=${el.readyState} ns=${el.networkState}`
+            + ` t=${el.currentTime.toFixed(3)} paused=${el.paused}`
+            + ` seeking=${el.seeking} autoplay=${el.autoplay} loop=${el.loop}`
+            + ` muted=${el.muted} preload=${el.preload}`
+            + (el.error ? ` error=${el.error.code}` : ''));
+    };
+    ['loadstart', 'durationchange', 'loadedmetadata', 'loadeddata', 'canplay',
+     'canplaythrough', 'play', 'playing', 'pause', 'waiting', 'stalled',
+     'suspend', 'seeking', 'seeked', 'timeupdate', 'ended', 'error', 'abort',
+     'emptied', 'resize'].forEach((t) => document.addEventListener(t, trace, true));
+    // Device census: what the page's call settings can offer.
+    const census = () => navigator.mediaDevices && navigator.mediaDevices.enumerateDevices()
+        .then((ds) => {
+            const n = (k) => ds.filter((d) => d.kind === k).length;
+            console.log(`[devices] audioinput=${n('audioinput')} audiooutput=${n('audiooutput')}`
+                + ` videoinput=${n('videoinput')} labels=${ds.some((d) => d.label) ? 'yes' : 'no'}`
+                + ` setSinkId=${'setSinkId' in HTMLMediaElement.prototype}`);
+        }).catch((e) => console.log('[devices] enumerateDevices failed: ' + e));
+    setTimeout(census, 5000);
+    if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', census);
+})();
+"""
+
 
 class WhatsAppWindow(Adw.ApplicationWindow):
     def __init__(self, **kwargs):
@@ -473,7 +804,36 @@ class WhatsAppWindow(Adw.ApplicationWindow):
         policies = WebKit.WebsitePolicies(
             autoplay=WebKit.AutoplayPolicy.ALLOW,
         )
+        # Web-process memory budget. WebKit's pressure handler polls the web
+        # process's own footprint every 30 s against a base limit the GTK
+        # port leaves at min(3 GB, RAM): above a third of it the process is
+        # "conservative" (caches dropped on every poll), above half "strict"
+        # — every poll then deletes all JIT code, purges paused media
+        # elements' buffers and forces a GC, and JSC keeps its heap growth
+        # throttled. WhatsApp Web legitimately runs at 1–2 GB, so the
+        # 2026-11-10 18:52 instance was conservative after 35 min and strict
+        # from 1 h 17 on: 307 relief rounds in 2.5 h (journalctl
+        # _COMM=WebKitWebProcess under WEBKIT_DEBUG=MemoryPressure) — the
+        # slow-down over the day. Apple's ports size the same limit at 7 GB,
+        # or 15 GB above 16 GB RAM; use that, capped at 90 % of RAM. Strict
+        # relief at half of it still bounds the GIF/video pipeline leak
+        # (removed <video>s hold their decoder until GC; 11.5 GB scope peak
+        # 2026-11-08). No kill threshold: a crash reload is worse than a big
+        # process. WHATSAPP_MEMORY_LIMIT_MB or config "memory_limit_mb"
+        # override; 0 restores WebKit's default.
+        memory_limit_mb = _memory_limit_mb()
+        self._memory_limit_mb = memory_limit_mb
+        web_context_args = {}
+        if memory_limit_mb > 0:
+            pressure = WebKit.MemoryPressureSettings.new()
+            pressure.set_memory_limit(memory_limit_mb)
+            pressure.set_conservative_threshold(0.33)
+            pressure.set_strict_threshold(0.5)
+            pressure.set_kill_threshold(0.0)
+            pressure.set_poll_interval(30.0)
+            web_context_args["memory_pressure_settings"] = pressure
         self.webview = WebKit.WebView(
+            web_context=WebKit.WebContext(**web_context_args),
             network_session=network_session,
             website_policies=policies,
         )
@@ -487,6 +847,18 @@ class WhatsAppWindow(Adw.ApplicationWindow):
         # RTCPeerConnection is off by default; without it voice/video calls
         # cannot connect
         settings.set_enable_webrtc(True)
+        # Device pickers (2026-11-13): WebKitGTK lists speakers (GStreamer device
+        # monitor, Audio/Sink) and routes a media element to one (setSinkId), but
+        # keeps speakers out of enumerateDevices() unless ExposeSpeakers is on, so
+        # the site's call settings could offer microphones and cameras but no
+        # output. ...WithoutMicrophone lists them before any mic permission too.
+        for _feature in ("ExposeSpeakers", "ExposeSpeakersWithoutMicrophone"):
+            _set_webkit_feature(settings, _feature, True)
+        # --test only: WebKit's mock microphones/cameras/speakers, so the e2e
+        # can check device exposure in a jail with no audio server or camera
+        if TEST_MODE and os.environ.get("WHATSAPP_MOCK_CAPTURE") == "1":
+            _set_webkit_feature(settings, "MockCaptureDevices", True)
+            _set_webkit_feature(settings, "MockCaptureDevicesPrompt", False)
         settings.set_javascript_can_access_clipboard(True)
         # Popups opened from async callbacks carry no user gesture
         settings.set_javascript_can_open_windows_automatically(True)
@@ -538,11 +910,39 @@ class WhatsAppWindow(Adw.ApplicationWindow):
             WebKit.UserScriptInjectionTime.START,
             None, None,
         ))
+        # Before any page script: the observer must see each media element
+        # in the same task it is inserted, ahead of the resource-selection
+        # task that builds the GStreamer pipeline.
+        content_manager.add_script(WebKit.UserScript(
+            MEDIA_PRELOAD_JS,
+            WebKit.UserContentInjectedFrames.TOP_FRAME,
+            WebKit.UserScriptInjectionTime.START,
+            None, None,
+        ))
+        if DEV_LOGGING:
+            content_manager.add_script(WebKit.UserScript(
+                MEDIA_STATS_JS,
+                WebKit.UserContentInjectedFrames.TOP_FRAME,
+                WebKit.UserScriptInjectionTime.END,
+                None, None,
+            ))
         content_manager.register_script_message_handler("clipboardBridge")
         content_manager.connect(
             "script-message-received::clipboardBridge",
             self._on_paste_requested,
         )
+        if MEDIA_CAPTURE_DIR:
+            content_manager.add_script(WebKit.UserScript(
+                MEDIA_CAPTURE_JS,
+                WebKit.UserContentInjectedFrames.TOP_FRAME,
+                WebKit.UserScriptInjectionTime.END,
+                None, None,
+            ))
+            content_manager.register_script_message_handler("mediaCapture")
+            content_manager.connect(
+                "script-message-received::mediaCapture",
+                self._on_media_captured,
+            )
 
         # Filter WebKit's context menu down to spelling entries (playbook #32)
         self.webview.connect("context-menu", self._on_context_menu)
@@ -560,7 +960,12 @@ class WhatsAppWindow(Adw.ApplicationWindow):
         self.webview.connect("create", self._on_create_new_window)
         # Recover from web-process crashes instead of showing a dead view
         self._last_crash_reload = 0.0
+        self._web_process_crashes = 0
+        self._web_fd_peak = -1
         self.webview.connect("web-process-terminated", self._on_web_process_terminated)
+        self.webview.connect("notify::is-web-process-responsive", self._on_responsive_changed)
+        self._hang_timer = 0
+        self._web_process_hangs = 0
         self._load_retry_attempts = 0
         self._load_retry_pending = False
         self.webview.connect("load-changed", self._on_load_changed)
@@ -691,6 +1096,27 @@ class WhatsAppWindow(Adw.ApplicationWindow):
                 f.write(b"\0" * 4096)
         elif cmd == "check-cache":
             self._check_cache_storage_size()
+        elif cmd == "fd-watch":
+            # Key input round-trips through the web process, so F12 stalls
+            # while it is saturated (a GIF grid); this samples on a timer
+            # and writes to its own file instead.
+            GLib.timeout_add(500, self._fd_watch_tick)
+        return True
+
+    def _fd_watch_tick(self):
+        fds, limit = _web_process_fd_stats()
+        self._web_fd_peak = max(self._web_fd_peak, fds)
+        tmp = TEST_FDWATCH_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(
+                f"title={self.webview.get_title() or ''}\n"
+                f"web_fds={fds}\n"
+                f"web_fd_peak={self._web_fd_peak}\n"
+                f"web_fd_limit={limit}\n"
+                f"web_crashes={self._web_process_crashes}\n"
+                f"web_hangs={self._web_process_hangs}\n"
+            )
+        os.replace(tmp, TEST_FDWATCH_FILE)
         return True
 
     def _on_dump_state(self, _widget=None, _args=None):
@@ -701,6 +1127,7 @@ class WhatsAppWindow(Adw.ApplicationWindow):
         ua = self.webview.get_settings().get_user_agent()
         dl_dir = _download_dir()
         dl_files = sorted(os.listdir(dl_dir)) if os.path.isdir(dl_dir) else []
+        web_fds, web_fd_limit = _web_process_fd_stats()
 
         state = (
             f"title={title}\n"
@@ -713,6 +1140,11 @@ class WhatsAppWindow(Adw.ApplicationWindow):
             f"dl_active={len(self._downloads)}\n"
             f"dl_dupes={self._download_dupes}\n"
             f"cache_clears={self._cache_clears}\n"
+            f"web_fds={web_fds}\n"
+            f"web_fd_limit={web_fd_limit}\n"
+            f"web_crashes={self._web_process_crashes}\n"
+            f"web_hangs={self._web_process_hangs}\n"
+            f"mem_limit_mb={self._memory_limit_mb}\n"
         )
         # Atomic write so the e2e harness never reads a half-written dump
         # (playbook #31)
@@ -731,6 +1163,33 @@ class WhatsAppWindow(Adw.ApplicationWindow):
         # harness (stdout is not) so test failures include the app's log
         if DEV_LOGGING:
             print(f"[paste] {msg}", file=sys.stderr, flush=True)
+
+    def _on_media_captured(self, _content_manager, value):
+        """--dev + WHATSAPP_CAPTURE_MEDIA_DIR: write a blob: media file the
+        page loaded to the capture directory, named by content hash."""
+        try:
+            msg = json.loads(value.to_string())
+            data = base64.b64decode(msg["data"])
+            kind = str(msg.get("type", ""))
+        except (ValueError, KeyError, TypeError) as e:
+            self._devlog(f"[capture] bad message: {e}")
+            return
+        try:
+            os.makedirs(MEDIA_CAPTURE_DIR, exist_ok=True)
+            used = sum(e.stat().st_size for e in os.scandir(MEDIA_CAPTURE_DIR) if e.is_file())
+            if used + len(data) > MEDIA_CAPTURE_MAX_BYTES:
+                self._devlog(f"[capture] directory full ({used} bytes) — skipped {kind}")
+                return
+            ext = {"video/mp4": "mp4", "video/webm": "webm", "audio/ogg": "ogg",
+                   "audio/mpeg": "mp3", "audio/mp4": "m4a"}.get(kind, "bin")
+            name = f"{msg.get('tag', 'media')}-{hashlib.sha1(data).hexdigest()[:10]}.{ext}"
+            path = os.path.join(MEDIA_CAPTURE_DIR, name)
+            if not os.path.exists(path):
+                with open(path, "wb") as f:
+                    f.write(data)
+            self._devlog(f"[capture] {path} ({len(data)} bytes, {kind})")
+        except OSError as e:
+            self._devlog(f"[capture] write failed: {e}")
 
     def _on_paste_requested(self, _content_manager, _message):
         clipboard = self.get_clipboard()
@@ -919,6 +1378,10 @@ class WhatsAppWindow(Adw.ApplicationWindow):
                 WebKit.NotificationPermissionRequest,
                 WebKit.MediaKeySystemPermissionRequest,
                 WebKit.UserMediaPermissionRequest,
+                # enumerateDevices(): without it WebKit hands the page one
+                # unnamed placeholder per kind and no speakers, so the site's
+                # call settings cannot pick a microphone, camera or output
+                WebKit.DeviceInfoPermissionRequest,
             ),
         ):
             request.allow()
@@ -971,9 +1434,58 @@ class WhatsAppWindow(Adw.ApplicationWindow):
     def _on_web_process_terminated(self, webview, reason):
         self._devlog(f"web process terminated: {reason}")
         now = time.monotonic()
+        # A hang kill is deliberate and one-off: always reload, or the
+        # window is left on a dead page.
+        if reason == WebKit.WebProcessTerminationReason.TERMINATED_BY_API:
+            self._last_crash_reload = now
+            webview.reload()
+            return
+        self._web_process_crashes += 1
         if now - self._last_crash_reload > 10:
             self._last_crash_reload = now
             webview.reload()
+
+    # -- Hang recovery --
+    # A frozen window that never comes back by itself: the web process's
+    # main thread parked on a futex, zero CPU, every GStreamer thread idle.
+    # Two sites found with gdb (2026-11-10), both GStreamer state changes
+    # made synchronously on WebKit's main thread: (1) autoaudiosink's
+    # fallthrough into openalsink → pipewire-alsa when PulseAudio is
+    # unreachable (fixed by the sink ranks at the top of the file); (2) a
+    # BUFFERING-triggered pause taking the video sink's preroll lock while
+    # the sink's streaming thread holds it in triggerRepaint(), waiting for
+    # the main thread to draw — only in WebKit's non-accelerated compositing
+    # path (the headless cage), never on the desktop. Kept as insurance:
+    # WebKit flags the process unresponsive once a ping (sent with input
+    # events) goes unanswered; if it stays that way, kill it so the crash
+    # path reloads.
+
+    HANG_KILL_SECONDS = 15
+
+    def _on_responsive_changed(self, webview, _pspec):
+        if webview.get_is_web_process_responsive():
+            if self._hang_timer:
+                GLib.source_remove(self._hang_timer)
+                self._hang_timer = 0
+        elif not self._hang_timer:
+            self._devlog("web process unresponsive")
+            self._hang_timer = GLib.timeout_add_seconds(
+                self.HANG_KILL_SECONDS, self._kill_hung_web_process)
+
+    def _kill_hung_web_process(self):
+        self._hang_timer = 0
+        if not self.webview.get_is_web_process_responsive():
+            if _web_process_traced():
+                # gdb has it stopped (debug-live.sh --trace: symbol loading,
+                # or the crash dump we are after) — look again later instead.
+                self._devlog("web process unresponsive under a debugger — not killing")
+                self._hang_timer = GLib.timeout_add_seconds(
+                    self.HANG_KILL_SECONDS, self._kill_hung_web_process)
+                return False
+            self._devlog(f"web process hung {self.HANG_KILL_SECONDS}s — terminating")
+            self._web_process_hangs += 1
+            self.webview.terminate_web_process()
+        return False
 
     def _on_load_changed(self, _webview, event):
         if event == WebKit.LoadEvent.FINISHED:

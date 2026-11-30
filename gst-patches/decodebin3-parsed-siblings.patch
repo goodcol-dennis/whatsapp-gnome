@@ -1,0 +1,163 @@
+--- a/gst/playback/gstdecodebin3.c	2026-11-11 02:21:07.107161713 -0800
++++ b/gst/playback/gstdecodebin3.c	2026-11-11 02:22:44.604630061 -0800
+@@ -1978,6 +1978,97 @@
+   gst_element_sync_state_with_parent (input->identity);
+ }
+ 
++/** gst_decodebin_input_finish_parsed_setup:
++ * @input: A #DecodebinInput whose stream collection is now known
++ *
++ * Creates the identity passthrough if nothing handles the input yet, removes
++ * the caps/collection detection probe and drains the events that were
++ * postponed until the collection was known.
++ **/
++static void
++gst_decodebin_input_finish_parsed_setup (DecodebinInput * input)
++{
++  GstDecodebin3 *dbin = input->dbin;
++  GList *events;
++
++  /* If we are waiting to create an identity passthrough, do it now */
++  if (!input->parsebin && !input->identity)
++    gst_decodebin_input_setup_identity (input);
++
++  /* Remove buffer probe for caps/collection detection */
++  if (input->input_probe) {
++    gst_pad_remove_probe (input->ghost_sink, input->input_probe);
++    input->input_probe = 0;
++  }
++
++  /* Drain all pending events */
++  events = input->events_waiting_for_collection;
++  input->events_waiting_for_collection = NULL;
++  if (events) {
++    GList *tmp;
++    GST_DEBUG_OBJECT (input->ghost_sink, "Draining pending events");
++    for (tmp = events; tmp; tmp = tmp->next)
++      gst_pad_event_default (input->ghost_sink, GST_OBJECT (dbin), tmp->data);
++    g_list_free (events);
++  }
++}
++
++/** gst_decodebin_input_setup_waiting_siblings:
++ * @dbin: A #GstDecodebin3
++ * @origin: The input that just received a stream collection
++ *
++ * Parsed inputs (urisourcebin with parse-streams) carry one elementary stream
++ * each, all fed by the same demuxer, which pushes the STREAM_COLLECTION event
++ * on a pad only right before that pad's first buffer. A sibling input can
++ * therefore sit with its STREAM_START and CAPS postponed while another input
++ * already flows. Until it is set up it has no multiqueue slot, so multiqueue
++ * cannot know that a stream is still to come and will not grow the interleave
++ * window for it. If the flowing stream's first chunk is longer than that
++ * window (MP4 files with coarse chunk interleaving), the demuxer blocks on the
++ * full queue and the sibling's first buffer never arrives: the pipeline never
++ * prerolls. Set such siblings up now, from the collection they belong to.
++ *
++ * Must be called without INPUT_LOCK held.
++ **/
++static void
++gst_decodebin_input_setup_waiting_siblings (GstDecodebin3 * dbin,
++    DecodebinInput * origin)
++{
++  GList *tmp, *waiting = NULL;
++  GstStreamCollection *collection = origin->collection;
++
++  if (!collection)
++    return;
++
++  INPUT_LOCK (dbin);
++  for (tmp = dbin->inputs; tmp; tmp = tmp->next) {
++    DecodebinInput *input = tmp->data;
++    GstStream *stream;
++
++    if (input == origin || !input->input_is_parsed || input->parsebin
++        || input->identity || input->collection
++        || !input->events_waiting_for_collection)
++      continue;
++    stream = gst_pad_get_stream (input->ghost_sink);
++    if (!stream)
++      continue;
++    if (stream_in_collection (collection, gst_stream_get_stream_id (stream))) {
++      GST_DEBUG_OBJECT (input->ghost_sink,
++          "Stream %s is in the collection received on another input, "
++          "setting the input up now", gst_stream_get_stream_id (stream));
++      gst_object_replace ((GstObject **) & input->collection,
++          (GstObject *) collection);
++      waiting = g_list_append (waiting, input);
++    }
++    gst_object_unref (stream);
++  }
++  INPUT_UNLOCK (dbin);
++
++  for (tmp = waiting; tmp; tmp = tmp->next)
++    gst_decodebin_input_finish_parsed_setup (tmp->data);
++  g_list_free (waiting);
++}
++
+ static gboolean
+ sink_event_function (GstPad * sinkpad, GstDecodebin3 * dbin, GstEvent * event)
+ {
+@@ -2085,25 +2176,11 @@
+         INPUT_UNLOCK (dbin);
+       }
+ 
+-      /* If we are waiting to create an identity passthrough, do it now */
+-      if (!input->parsebin && !input->identity)
+-        gst_decodebin_input_setup_identity (input);
++      gst_decodebin_input_finish_parsed_setup (input);
+ 
+-      /* Remove buffer probe for caps/collection detection */
+-      if (input->input_probe) {
+-        gst_pad_remove_probe (sinkpad, input->input_probe);
+-        input->input_probe = 0;
+-      }
+-
+-      /* Drain all pending events */
+-      if (input->events_waiting_for_collection) {
+-        GST_DEBUG_OBJECT (sinkpad, "Draining pending events");
+-        GList *tmp;
+-        for (tmp = input->events_waiting_for_collection; tmp; tmp = tmp->next)
+-          gst_pad_event_default (sinkpad, GST_OBJECT (dbin), tmp->data);
+-        g_list_free (input->events_waiting_for_collection);
+-        input->events_waiting_for_collection = NULL;
+-      }
++      /* Sibling parsed inputs fed by the same demuxer may be waiting for
++       * this very collection; set them up before any data flows */
++      gst_decodebin_input_setup_waiting_siblings (dbin, input);
+       break;
+     }
+     case GST_EVENT_CAPS:
+@@ -2130,6 +2207,32 @@
+           INPUT_UNLOCK (dbin);
+           break;
+         }
++        if (input->input_is_parsed && !input->collection) {
++          /* The collection may already be known from a sibling input */
++          GstStream *stream = gst_pad_get_stream (sinkpad);
++          GstStreamCollection *known = NULL;
++
++          SELECTION_LOCK (dbin);
++          if (dbin->input_collection && dbin->input_collection->collection)
++            known = gst_object_ref (dbin->input_collection->collection);
++          SELECTION_UNLOCK (dbin);
++          if (stream && known
++              && stream_in_collection (known,
++                  gst_stream_get_stream_id (stream))) {
++            GST_DEBUG_OBJECT (sinkpad,
++                "parsebin not required and the stream is in the known "
++                "collection, creating identity passthrough element now");
++            gst_object_replace ((GstObject **) & input->collection,
++                (GstObject *) known);
++            gst_decodebin_input_finish_parsed_setup (input);
++          }
++          if (known)
++            gst_object_unref (known);
++          if (stream)
++            gst_object_unref (stream);
++          if (input->identity)
++            break;
++        }
+         GST_DEBUG_OBJECT (sinkpad,
+             "parsebin not required. Will create identity passthrough element once we get the collection");
+         break;

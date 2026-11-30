@@ -1,0 +1,39 @@
+--- a/gst/playback/gsturisourcebin.c
++++ b/gst/playback/gsturisourcebin.c
+@@ -3425,6 +3425,28 @@
+   return res;
+ }
+ 
++/* A blob: URI (WebKit) names data that is entirely in memory: it is fully
++ * "downloaded" before playback starts. WebKit plays blobs with
++ * use-buffering=false and no download buffering, so no element ever posts a
++ * buffering message, and WebKitGTK only reports HAVE_ENOUGH_DATA for a
++ * paused, non-looping element after a buffering/download level of 100 %.
++ * Pages that wait for canplaythrough before playing (WhatsApp's status
++ * viewer) then wait forever. Say what is true: the download is complete. */
++static void
++gst_uri_source_bin_post_blob_complete (GstURISourceBin * urisrc)
++{
++  GstMessage *msg;
++
++  if (urisrc->use_buffering || !urisrc->uri
++      || g_ascii_strncasecmp (urisrc->uri, "blob:", 5) != 0)
++    return;
++
++  GST_DEBUG_OBJECT (urisrc, "blob: URI, posting download complete");
++  msg = gst_message_new_buffering (GST_OBJECT_CAST (urisrc), 100);
++  gst_message_set_buffering_stats (msg, GST_BUFFERING_DOWNLOAD, -1, -1, 0);
++  gst_element_post_message (GST_ELEMENT_CAST (urisrc), msg);
++}
++
+ static GstStateChangeReturn
+ gst_uri_source_bin_change_state (GstElement * element,
+     GstStateChange transition)
+@@ -3463,6 +3485,7 @@
+       urisrc->activated = TRUE;
+       g_cond_broadcast (&urisrc->activation_cond);
+       GST_URI_SOURCE_BIN_UNLOCK (element);
++      gst_uri_source_bin_post_blob_complete (urisrc);
+     }
+       break;
+     case GST_STATE_CHANGE_PAUSED_TO_READY:

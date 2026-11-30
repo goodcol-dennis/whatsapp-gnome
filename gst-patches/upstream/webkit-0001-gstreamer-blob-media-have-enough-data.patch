@@ -1,0 +1,43 @@
+From: Dennis Portello <dennis.portello@gmail.com>
+Subject: [PATCH] [GStreamer] Blob media never reach HaveEnoughData while paused
+https://bugs.webkit.org/show_bug.cgi?id=NNNNNN
+
+Reviewed by NOBODY (OOPS!).
+
+For a paused, non-looping element, MediaPlayerPrivateGStreamer::updateStates()
+reports HaveEnoughData only once m_didDownloadFinish is set, which comes from a
+GST_MESSAGE_BUFFERING or from the download fill timer. For blob: URLs
+updateDownloadBufferingFlag() disables download buffering (no fill timer) and
+configureElement() sets urisourcebin use-buffering=false (no buffering
+messages), so neither ever happens. The element stays at HaveFutureData and
+never fires canplaythrough; pages that call play() on canplaythrough
+(WhatsApp Web's status viewer) never play.
+
+Blob data is in memory, so treat it as fully downloaded.
+
+* Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp:
+(WebCore::MediaPlayerPrivateGStreamer::updateStates):
+---
+--- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+@@ -3091,6 +3091,11 @@
+             [[fallthrough]];
+         case GST_STATE_PLAYING: {
+             bool isLooping = player && player->isLooping();
++            // Blob data is entirely in memory: it is fully downloaded before playback starts.
++            // Download buffering is disabled for blob URIs and urisourcebin posts no buffering
++            // messages for them, so m_didDownloadFinish would never be set and a paused element
++            // would never reach HaveEnoughData (no canplaythrough event).
++            bool isLocalBlob = m_url.protocolIsBlob() && !isMediaSource();
+             if (m_wasBuffering) {
+                 GST_TRACE("[Buffering] m_isBuffering: %s --> %s", boolForPrinting(m_wasBuffering), boolForPrinting(m_isBuffering));
+ 
+@@ -3102,7 +3107,7 @@
+                     m_readyState = MediaPlayer::ReadyState::HaveCurrentData;
+                     m_networkState = MediaPlayer::NetworkState::Loading;
+                 }
+-            } else if (m_didDownloadFinish || isLooping) {
++            } else if (m_didDownloadFinish || isLooping || isLocalBlob) {
+                 m_readyState = MediaPlayer::ReadyState::HaveEnoughData;
+                 m_networkState = MediaPlayer::NetworkState::Loaded;
+             } else if (!isMediaStreamPlayer() && !m_isLegacyPlaybin && m_readyState < MediaPlayer::ReadyState::HaveFutureData) {
